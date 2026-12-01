@@ -76,6 +76,8 @@ Already have an API key and project ID? Skip the prompts:
 chief login --api-key "$CHIEF_API_KEY" --project proj_123
 ```
 
+To keep the key out of the process arguments, pipe it in with `--api-key-stdin` instead of `--api-key`; login then never prompts, and settings without a flag keep their saved values.
+
 ## Authentication & configuration
 
 `chief` authenticates with a Chief API key (a personal access token) scoped to a project. Settings resolve with the precedence **flag > environment variable > saved credentials > built-in default**, evaluated independently for each value.
@@ -87,6 +89,8 @@ chief login --api-key "$CHIEF_API_KEY" --project proj_123
 | Base URL  | `--base-url`  | `CHIEF_BASE_URL`     | `https://api.storytell.ai`  |
 
 `chief login` verifies the key against the API and writes it to a credentials file at `$XDG_CONFIG_HOME/chief/credentials.json` (or `~/.config/chief/credentials.json` when `XDG_CONFIG_HOME` is unset). The file holds a secret, so it is created with `0600` permissions inside a `0700` directory.
+
+`chief logout` removes the saved API key for the current host, or the one named by `--base-url`, and keeps its alias and project for the next login; it exits 0 when there is no key to remove.
 
 `chief doctor` reports where each effective setting came from, whether the credentials file is parseable and correctly permissioned, and whether the API is reachable:
 
@@ -108,6 +112,7 @@ Run `chief help` or `chief <command> --help` for full, generated usage at any ti
 ```
 chief
 ├── login                 Authenticate to a host and save credentials
+├── logout                Remove a host's saved API key
 ├── doctor                Diagnose local configuration and connectivity
 ├── project               Manage the default project
 │   ├── list
@@ -281,6 +286,9 @@ chief captures wait
 chief captures wait --live
 chief captures wait --follow --screenshots ./shots
 
+# Print one line per capture each time recording stops, until interrupted.
+chief captures wait --notify
+
 # Open a capture's link or a Live Session's.
 chief open https://chief.bot/shared/capture/4b1f...
 ```
@@ -289,6 +297,7 @@ chief open https://chief.bot/shared/capture/4b1f...
 | ---------------- | ---------------------------------------------------------------------------------- |
 | `--live`         | Print what came after a pause of five seconds, instead of when recording stops     |
 | `--follow`       | Keep printing what comes, one JSON object per line when piped (implies `--live`)   |
+| `--notify`       | Print where to read each capture whenever recording stops, until interrupted       |
 | `--capture`      | Wait for this capture alone, in any project                                        |
 | `--cursor`       | Wait for what changes after this cursor (default from now)                         |
 | `--timeout`      | Stop after this long, with an empty result if nothing came (default `0`, no limit) |
@@ -296,6 +305,12 @@ chief open https://chief.bot/shared/capture/4b1f...
 | `--all-projects` | Look in every project                                                              |
 
 `wait` returns at once when nothing is being recorded. Each result has the command that goes on from it, whose cursor skips nothing: `read` prints it as `wait`, and `wait` as `next`. An entry whose id was seen before replaces the earlier one. `--follow` outlives a failing connection; if its cursor is too old it says so and follows from then on. Ctrl-C ends it without an error.
+
+`--notify` is for a monitor that wakes an agent once per finished recording. It prints plain text even when piped, one line per capture with entries it hasn't printed that capture for, so a rename or a change to who said something prints nothing. A line holds no words of the capture: only its id, its title, and how to read it. With `--json` each line is an object with `capture_id`, `title` and `read`. It can't be combined with `--live`, `--follow`, `--timeout` or `--screenshots`, keeps going through a failing connection, and exits only when the API key is rejected or lacks the scope (401 or 403).
+
+```text
+Chief capture capture-abc stopped recording: "Weekly sync". Read it with the chief MCP read_capture tool (capture_id capture-abc), or run: chief captures read capture-abc
+```
 
 A spoken entry labeled You is a best guess at who spoke. It can change for as long as the capture is being recorded, and is never proof.
 

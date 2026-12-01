@@ -87,6 +87,7 @@ func Execute(ctx context.Context) error {
 	pf.BoolVar(&noColor, "no-color", false, "disable colored output")
 
 	root.AddCommand(newLoginCommand(state))
+	root.AddCommand(newLogoutCommand(state))
 	root.AddCommand(newProjectCommand(state))
 	root.AddCommand(newEnvCommand(state))
 	root.AddCommand(newDoctorCommand(state))

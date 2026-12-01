@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"slices"
@@ -19,6 +20,16 @@ import (
 // someone talks without the pause a wait otherwise ends at.
 const followEvery = 30 * time.Second
 
+const (
+	// notifyIdle paces --notify between waits: one that starts while nothing is
+	// being recorded returns at once.
+	notifyIdle = 10 * time.Second
+	// notifyRetry is the first pause after a failed wait, doubling to
+	// notifyRetryMax.
+	notifyRetry    = time.Second
+	notifyRetryMax = time.Minute
+)
+
 type captureWaitFlags struct {
 	captureScopeFlags
 	cursor      string
@@ -27,6 +38,7 @@ type captureWaitFlags struct {
 	follow      bool
 	timeout     time.Duration
 	screenshots string
+	notify      bool
 }
 
 func newCapturesWaitCommand(state *app) *cobra.Command {
@@ -37,7 +49,9 @@ func newCapturesWaitCommand(state *app) *cobra.Command {
 		Long: "wait blocks until nothing is being recorded any more, which is when who said what has settled, and prints what " +
 			"changed since the cursor. If nothing is being recorded it prints that at once. With --live it prints what came as " +
 			"soon as there is a pause. If it is interrupted or times out while something is still being recorded, it prints " +
-			"none of the words, and waiting again brings them. Waiting again from the cursor it prints misses nothing.",
+			"none of the words, and waiting again brings them. Waiting again from the cursor it prints misses nothing. With --notify " +
+			"it runs until interrupted and, each time recording stops, prints one plain line per capture with entries it hasn't " +
+			"printed that capture for, naming the capture and how to read it but none of its words, for a monitor that wakes an agent.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runCapturesWait(cmd.Context(), state, f, followEvery)
@@ -49,6 +63,10 @@ func newCapturesWaitCommand(state *app) *cobra.Command {
 	cmd.Flags().BoolVar(&f.follow, "follow", false, "keep printing what comes, one JSON object per line when piped (implies --live)")
 	cmd.Flags().DurationVar(&f.timeout, "timeout", 0, "stop waiting after this long, with an empty result if nothing came (0 waits for as long as it takes)")
 	cmd.Flags().StringVar(&f.screenshots, "screenshots", "", "save new screenshots in this directory")
+	cmd.Flags().BoolVar(&f.notify, "notify", false, "run until interrupted, printing one line per capture each time recording stops")
+	for _, other := range []string{"live", "follow", "timeout", "screenshots"} {
+		cmd.MarkFlagsMutuallyExclusive("notify", other)
+	}
 	f.register(cmd)
 	return cmd
 }
@@ -98,6 +116,9 @@ func runCapturesWait(ctx context.Context, state *app, f *captureWaitFlags, every
 		defer cancel()
 	}
 
+	if f.notify {
+		return notifyCaptures(ctx, state, opts, notifyIdle, notifyRetry)
+	}
 	if f.follow {
 		return followCaptures(ctx, waitCtx, state, opts, dir, every)
 	}
@@ -224,6 +245,91 @@ func followCaptures(
 		rules = ""
 	}
 	return nil
+}
+
+// notifyCaptures prints where to read each capture that changed by the time
+// nothing is being recorded, until ctx ends: once for each time it brings an
+// entry this process hasn't printed that capture for. A rename, or a change to
+// who said an entry already printed for, wakes no one. Only a credential that is
+// rejected or lacks the scope ends it early: whoever runs it takes an exit as a
+// reason to stop listening. A cursor too old starts over from now, letting go of
+// what it missed.
+func notifyCaptures(ctx context.Context, state *app, opts chief.WaitOptions, idle, retry time.Duration) error {
+	opts.UntilStopped = true
+	backoff := retry
+	// announced is the entry ids printed for, by capture. It grows by an id per
+	// entry for as long as the process runs.
+	announced := map[string]map[string]bool{}
+	for ctx.Err() == nil {
+		page, err := state.chief.Captures.Wait(ctx, opts)
+		apiErr, _ := chief.IsAPIError(err)
+		switch {
+		case apiErr != nil && (apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden):
+			return err
+		case chief.IsGone(err) && opts.Cursor != "":
+			opts.Cursor = ""
+			continue
+		case err != nil:
+			pause(ctx, backoff)
+			backoff = min(2*backoff, notifyRetryMax)
+			continue
+		}
+		backoff = retry
+		// Recording is nil or still going only when ctx ended mid-wait.
+		if len(page.Recording) > 0 || page.Recording == nil {
+			continue
+		}
+		opts.Cursor = page.Cursor
+		for _, c := range page.Data {
+			if c.Deleted {
+				continue
+			}
+			seen, fresh := announced[c.CaptureID], false
+			if seen == nil {
+				seen = map[string]bool{}
+				announced[c.CaptureID] = seen
+			}
+			for _, e := range c.Entries {
+				if !e.Deleted && !seen[e.EntryID] {
+					seen[e.EntryID], fresh = true, true
+				}
+			}
+			if !fresh {
+				continue
+			}
+			if err := printStopped(state.printer, c); err != nil {
+				return err
+			}
+		}
+		pause(ctx, idle)
+	}
+	return nil
+}
+
+// printStopped prints where to read a capture and nothing from inside it but its
+// title, cut short. In text the title's double quotes become single ones, so
+// that none of it can pass for the rest of the line.
+func printStopped(p *printer, c chief.CaptureChange) error {
+	title, read := truncateName(oneLine(c.Title), 80), "chief captures read "+c.CaptureID
+	if p.json {
+		return p.writeJSONLine(struct {
+			CaptureID string `json:"capture_id"`
+			Title     string `json:"title"`
+			Read      string `json:"read"`
+		}{c.CaptureID, title, read})
+	}
+	p.line(fmt.Sprintf(`Chief capture %s stopped recording: "%s". Read it with the chief MCP read_capture tool (capture_id %s), or run: %s`,
+		c.CaptureID, strings.ReplaceAll(title, `"`, "'"), c.CaptureID, read))
+	return nil
+}
+
+func pause(ctx context.Context, d time.Duration) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
 }
 
 func waitAtMost(
