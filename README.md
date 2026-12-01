@@ -76,6 +76,8 @@ Already have an API key and project ID? Skip the prompts:
 chief login --api-key "$CHIEF_API_KEY" --project proj_123
 ```
 
+To keep the key out of the process arguments, pipe it in with `--api-key-stdin` instead of `--api-key`; login then never prompts, and settings without a flag keep their saved values.
+
 ## Authentication & configuration
 
 `chief` authenticates with a Chief API key (a personal access token) scoped to a project. Settings resolve with the precedence **flag > environment variable > saved credentials > built-in default**, evaluated independently for each value.
@@ -87,6 +89,8 @@ chief login --api-key "$CHIEF_API_KEY" --project proj_123
 | Base URL  | `--base-url`  | `CHIEF_BASE_URL`     | `https://api.storytell.ai`  |
 
 `chief login` verifies the key against the API and writes it to a credentials file at `$XDG_CONFIG_HOME/chief/credentials.json` (or `~/.config/chief/credentials.json` when `XDG_CONFIG_HOME` is unset). The file holds a secret, so it is created with `0600` permissions inside a `0700` directory.
+
+`chief logout` removes the saved API key for the current host, or the one named by `--base-url`, and keeps its alias and project for the next login; it exits 0 when there is no key to remove.
 
 `chief doctor` reports where each effective setting came from, whether the credentials file is parseable and correctly permissioned, and whether the API is reachable:
 
@@ -108,6 +112,7 @@ Run `chief help` or `chief <command> --help` for full, generated usage at any ti
 ```
 chief
 ├── login                 Authenticate to a host and save credentials
+├── logout                Remove a host's saved API key
 ├── doctor                Diagnose local configuration and connectivity
 ├── project               Manage the default project
 │   ├── list
@@ -138,6 +143,9 @@ chief
 │   └── create / list / get / update / delete
 ├── sessions              Inspect and manage sessions
 │   └── list / get / transcript / update / delete
+├── captures              Read and follow the captures you record
+│   └── list / read / screenshot / wait
+├── open                  Open a link to a capture or a Live Session
 ├── mcp                   Generate MCP server config for coding agents
 │   └── config
 └── api                   Make a raw authenticated API request
@@ -260,6 +268,54 @@ chief sessions transcript session_abc     # full transcript, one line per turn
 chief sessions update session_abc --name "Onboarding" --description "Notes"
 chief sessions delete session_abc
 ```
+
+### Captures
+
+Read what you record with Chief Companion, and wait for more. `list`, `read` and `wait` look in the configured project; `--all-projects` looks in every one and can't be combined with `--project`. Naming a capture needs no project. These commands print JSON whenever stdout is not a terminal.
+
+```bash
+chief captures list
+chief captures read                          # the latest one
+chief captures read capture-abc              # in parts of about 40 KB
+chief captures screenshot capture-abc d8aad64dib2c7m3ae7a0 -o screen.jpg
+
+# Wait until nothing is being recorded any more, then print what was added.
+chief captures wait
+
+# Print what is said as it is said.
+chief captures wait --live
+chief captures wait --follow --screenshots ./shots
+
+# Print one line per capture each time recording stops, until interrupted.
+chief captures wait --notify
+
+# Open a capture's link or a Live Session's.
+chief open https://chief.bot/shared/capture/4b1f...
+```
+
+| Flag (`wait`)    | Description                                                                        |
+| ---------------- | ---------------------------------------------------------------------------------- |
+| `--live`         | Print what came after a pause of five seconds, instead of when recording stops     |
+| `--follow`       | Keep printing what comes, one JSON object per line when piped (implies `--live`)   |
+| `--notify`       | Print what came into each capture whenever recording stops, until interrupted      |
+| `--key`          | With `--notify`, print only while this session was the one active last             |
+| `--capture`      | Wait for this capture alone, in any project                                        |
+| `--cursor`       | Wait for what changes after this cursor (default from now)                         |
+| `--timeout`      | Stop after this long, with an empty result if nothing came (default `0`, no limit) |
+| `--screenshots`  | Save new screenshots in this directory, named by entry id                          |
+| `--all-projects` | Look in every project                                                              |
+
+`wait` returns at once when nothing is being recorded. Each result has the command that goes on from it, whose cursor skips nothing: `read` prints it as `wait`, and `wait` as `next`. An entry whose id was seen before replaces the earlier one. `--follow` outlives a failing connection; if its cursor is too old it says so and follows from then on. Ctrl-C ends it without an error.
+
+`--notify` is for a monitor that wakes an agent once per finished recording. Each time recording stops it prints, for each capture, the entries it hasn't printed that capture for, so a rename or a change to who said something prints nothing. On a terminal that is the capture's title and id followed by those entries. Piped, where an agent reads it, it is one plain line per capture that holds no words of the capture: only its id, its title, how many entries of each sort came, and how to read it. With `--json` each line is an object with `capture_id`, `title`, `read` and `new` (counts of `spoken`, `spoken_from_you`, `typed`, `screenshots` and `other`). It can't be combined with `--live`, `--follow`, `--timeout` or `--screenshots`, keeps going through a failing connection, and exits only when the API key is rejected or lacks the scope (401 or 403).
+
+```text
+Chief capture capture-abc ("Weekly sync"): 3 new spoken lines (2 from you) and 1 new screenshot. Read it with the chief MCP read_capture tool (capture_id capture-abc), or run: chief captures read capture-abc
+```
+
+When several agent sessions each run `--notify`, `--key` makes only the one the user is working in print. The key is the process id of the session's Claude Code. Each session's hooks run `chief captures listening --key <pid>` whenever the user acts in it, which records the time in `listening.json` next to the credentials and forgets sessions whose process has ended. `wait --notify --key <pid>` counts its own start as activity, and prints a capture's entries only while no live session was active later. What it skips stays skipped, so switching sessions doesn't replay it. `listening` prints nothing, needs no API key or network access, and succeeds even when it can't write the file. Without `--key`, `--notify` always prints.
+
+A spoken entry labeled You is a best guess at who spoke. It can change for as long as the capture is being recorded, and is never proof.
 
 ## Use with AI agents
 
