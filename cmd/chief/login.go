@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"strings"
 
 	"charm.land/huh/v2"
 	"github.com/Storytell-ai/chief-go/chief"
@@ -41,6 +43,7 @@ func newLoginCommand(state *app) *cobra.Command {
 		},
 	}
 	cmd.Flags().String("alias", "", "friendly name for this host, usable with `chief env use`")
+	cmd.Flags().Bool("api-key-stdin", false, "read the API key from standard input instead of --api-key")
 	return cmd
 }
 
@@ -55,10 +58,12 @@ type loginInputs struct {
 
 // gatherLoginInputs resolves each setting from its flag, an interactive prompt,
 // or the existing host entry, in that order. The base URL additionally falls
-// back to the active host so a bare `login` re-authenticates it.
+// back to the active host so a bare `login` re-authenticates it. Reading the
+// key from stdin makes the whole login non-interactive, as stdin is spent.
 func (state *app) gatherLoginInputs(cmd *cobra.Command, creds *credentials) (loginInputs, error) {
 	p := state.printer
-	interactive := isInteractive()
+	keyFromStdin, _ := cmd.Flags().GetBool("api-key-stdin")
+	interactive := isInteractive() && !keyFromStdin
 
 	var baseURL string
 	switch {
@@ -105,10 +110,24 @@ func (state *app) gatherLoginInputs(cmd *cobra.Command, creds *credentials) (log
 	return loginInputs{baseURL: baseURL, project: project, apiKey: apiKey, alias: alias, insecure: insecure}, nil
 }
 
-// resolveLoginKey picks the API key from the flag, a hidden prompt, or the
-// existing key. An empty interactive entry keeps the existing key.
+// resolveLoginKey picks the API key from stdin, the flag, a hidden prompt, or
+// the existing key. An empty interactive entry keeps the existing key; empty
+// stdin is an error.
 func (state *app) resolveLoginKey(cmd *cobra.Command, interactive bool, existingKey string) (string, error) {
+	keyFromStdin, _ := cmd.Flags().GetBool("api-key-stdin")
 	switch {
+	case keyFromStdin && cmd.Flags().Changed("api-key"):
+		return "", errors.New("--api-key and --api-key-stdin are mutually exclusive")
+	case keyFromStdin:
+		raw, err := io.ReadAll(cmd.InOrStdin())
+		if err != nil {
+			return "", fmt.Errorf("read API key from stdin: %w", err)
+		}
+		key := strings.TrimSpace(string(raw))
+		if key == "" {
+			return "", errors.New("--api-key-stdin: standard input is empty")
+		}
+		return key, nil
 	case cmd.Flags().Changed("api-key"):
 		v, _ := cmd.Flags().GetString("api-key")
 		return v, nil
@@ -128,7 +147,7 @@ func (state *app) resolveLoginKey(cmd *cobra.Command, interactive bool, existing
 	case existingKey != "":
 		return existingKey, nil
 	default:
-		return "", errors.New("provide --api-key (non-interactive)")
+		return "", errors.New("provide --api-key or --api-key-stdin (non-interactive)")
 	}
 }
 
