@@ -41,6 +41,7 @@ func newCapturesCommand(state *app) *cobra.Command {
 	cmd.AddCommand(newCapturesReadCommand(state))
 	cmd.AddCommand(newCapturesScreenshotCommand(state))
 	cmd.AddCommand(newCapturesWaitCommand(state))
+	cmd.AddCommand(newCapturesListeningCommand())
 	return cmd
 }
 

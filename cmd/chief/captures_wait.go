@@ -39,6 +39,7 @@ type captureWaitFlags struct {
 	timeout     time.Duration
 	screenshots string
 	notify      bool
+	key         int
 }
 
 func newCapturesWaitCommand(state *app) *cobra.Command {
@@ -50,8 +51,10 @@ func newCapturesWaitCommand(state *app) *cobra.Command {
 			"changed since the cursor. If nothing is being recorded it prints that at once. With --live it prints what came as " +
 			"soon as there is a pause. If it is interrupted or times out while something is still being recorded, it prints " +
 			"none of the words, and waiting again brings them. Waiting again from the cursor it prints misses nothing. With --notify " +
-			"it runs until interrupted and, each time recording stops, prints one plain line per capture with entries it hasn't " +
-			"printed that capture for, naming the capture and how to read it but none of its words, for a monitor that wakes an agent.",
+			"it runs until interrupted and, each time recording stops, prints the entries new to each capture since it last printed " +
+			"it. Piped, for a monitor that wakes an agent, that is one line per capture with how many of each sort came and how " +
+			"to read them, but none of their words. With --key it prints only while its session is the one `chief captures " +
+			"listening` marked last.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runCapturesWait(cmd.Context(), state, f, followEvery)
@@ -63,7 +66,8 @@ func newCapturesWaitCommand(state *app) *cobra.Command {
 	cmd.Flags().BoolVar(&f.follow, "follow", false, "keep printing what comes, one JSON object per line when piped (implies --live)")
 	cmd.Flags().DurationVar(&f.timeout, "timeout", 0, "stop waiting after this long, with an empty result if nothing came (0 waits for as long as it takes)")
 	cmd.Flags().StringVar(&f.screenshots, "screenshots", "", "save new screenshots in this directory")
-	cmd.Flags().BoolVar(&f.notify, "notify", false, "run until interrupted, printing one line per capture each time recording stops")
+	cmd.Flags().BoolVar(&f.notify, "notify", false, "run until interrupted, printing what came into each capture each time recording stops")
+	cmd.Flags().IntVar(&f.key, "key", 0, "with --notify, print only while this session, by its Claude Code's process id, is the one active last")
 	for _, other := range []string{"live", "follow", "timeout", "screenshots"} {
 		cmd.MarkFlagsMutuallyExclusive("notify", other)
 	}
@@ -88,6 +92,9 @@ type savedScreenshot struct {
 }
 
 func runCapturesWait(ctx context.Context, state *app, f *captureWaitFlags, every time.Duration) error {
+	if f.key != 0 && !f.notify {
+		return errors.New("--key goes with --notify")
+	}
 	opts := chief.WaitOptions{Cursor: f.cursor, CaptureID: f.captureID, UntilStopped: !f.live && !f.follow}
 	if f.captureID == "" {
 		project, err := f.project(state)
@@ -117,7 +124,7 @@ func runCapturesWait(ctx context.Context, state *app, f *captureWaitFlags, every
 	}
 
 	if f.notify {
-		return notifyCaptures(ctx, state, opts, notifyIdle, notifyRetry)
+		return notifyCaptures(ctx, state, opts, f.key, notifyIdle, notifyRetry)
 	}
 	if f.follow {
 		return followCaptures(ctx, waitCtx, state, opts, dir, every)
@@ -247,16 +254,22 @@ func followCaptures(
 	return nil
 }
 
-// notifyCaptures prints where to read each capture that changed by the time
+// notifyCaptures prints what came into each capture that changed by the time
 // nothing is being recorded, until ctx ends: once for each time it brings an
-// entry this process hasn't printed that capture for. A rename, or a change to
-// who said an entry already printed for, wakes no one. Only a credential that is
-// rejected or lacks the scope ends it early: whoever runs it takes an exit as a
-// reason to stop listening. A cursor too old starts over from now, letting go of
-// what it missed.
-func notifyCaptures(ctx context.Context, state *app, opts chief.WaitOptions, idle, retry time.Duration) error {
+// entry this process hasn't printed that capture for, and of those entries only.
+// A rename, or a change to who said an entry already printed for, wakes no one.
+// With a key other than 0 it counts as that session's being active once it
+// starts, and prints only while no live session was active later; what it holds
+// back stays printed for, so that a switch of sessions doesn't replay it. Only a
+// credential that is rejected or lacks the scope ends it early: whoever runs it
+// takes an exit as a reason to stop listening. A cursor too old starts over from
+// now, letting go of what it missed.
+func notifyCaptures(ctx context.Context, state *app, opts chief.WaitOptions, key int, idle, retry time.Duration) error {
 	opts.UntilStopped = true
 	backoff := retry
+	if key != 0 {
+		_ = touchListening(key, time.Now())
+	}
 	// announced is the entry ids printed for, by capture. It grows by an id per
 	// entry for as long as the process runs.
 	announced := map[string]map[string]bool{}
@@ -284,20 +297,22 @@ func notifyCaptures(ctx context.Context, state *app, opts chief.WaitOptions, idl
 			if c.Deleted {
 				continue
 			}
-			seen, fresh := announced[c.CaptureID], false
+			seen := announced[c.CaptureID]
 			if seen == nil {
 				seen = map[string]bool{}
 				announced[c.CaptureID] = seen
 			}
+			var fresh []chief.CaptureEntry
 			for _, e := range c.Entries {
 				if !e.Deleted && !seen[e.EntryID] {
-					seen[e.EntryID], fresh = true, true
+					seen[e.EntryID] = true
+					fresh = append(fresh, e.CaptureEntry)
 				}
 			}
-			if !fresh {
+			if len(fresh) == 0 || key != 0 && !newestListening(key) {
 				continue
 			}
-			if err := printStopped(state.printer, c); err != nil {
+			if err := printNew(state.printer, c, fresh); err != nil {
 				return err
 			}
 		}
@@ -306,21 +321,97 @@ func notifyCaptures(ctx context.Context, state *app, opts chief.WaitOptions, idl
 	return nil
 }
 
-// printStopped prints where to read a capture and nothing from inside it but its
-// title, cut short. In text the title's double quotes become single ones, so
-// that none of it can pass for the rest of the line.
-func printStopped(p *printer, c chief.CaptureChange) error {
-	title, read := truncateName(oneLine(c.Title), 80), "chief captures read "+c.CaptureID
-	if p.json {
+// printNew prints what came into a capture. Off a terminal, where an agent reads
+// it, that is only how many entries of each sort came, the capture's title cut
+// short, and where to read it. There the title's double quotes become single
+// ones, so that none of it can pass for the rest of the line.
+func printNew(p *printer, c chief.CaptureChange, fresh []chief.CaptureEntry) error {
+	title, read, counts := truncateName(oneLine(c.Title), 80), "chief captures read "+c.CaptureID, countNew(fresh)
+	switch {
+	case p.json:
 		return p.writeJSONLine(struct {
-			CaptureID string `json:"capture_id"`
-			Title     string `json:"title"`
-			Read      string `json:"read"`
-		}{c.CaptureID, title, read})
+			CaptureID string     `json:"capture_id"`
+			Title     string     `json:"title"`
+			Read      string     `json:"read"`
+			New       newEntries `json:"new"`
+		}{c.CaptureID, title, read, counts})
+	case p.tty:
+		p.line(p.header.Render(oneLine(c.Title)) + " · " + p.subtle.Render(c.CaptureID))
+		for _, e := range fresh {
+			renderCaptureEntry(p, e)
+		}
+		p.line("")
+	default:
+		p.line(fmt.Sprintf(`Chief capture %s ("%s"): %s. Read it with the chief MCP read_capture tool (capture_id %s), or run: %s`,
+			c.CaptureID, strings.ReplaceAll(title, `"`, "'"), counts, c.CaptureID, read))
 	}
-	p.line(fmt.Sprintf(`Chief capture %s stopped recording: "%s". Read it with the chief MCP read_capture tool (capture_id %s), or run: %s`,
-		c.CaptureID, strings.ReplaceAll(title, `"`, "'"), c.CaptureID, read))
 	return nil
+}
+
+// newEntries is how many new entries of each sort a capture has. Other is
+// those of a sort none of the rest names, such as an emphasis or a suggestion.
+type newEntries struct {
+	Spoken        int `json:"spoken"`
+	SpokenFromYou int `json:"spoken_from_you"`
+	Typed         int `json:"typed"`
+	Screenshots   int `json:"screenshots"`
+	Other         int `json:"other"`
+}
+
+func countNew(entries []chief.CaptureEntry) newEntries {
+	var n newEntries
+	for _, e := range entries {
+		switch {
+		case e.EndedAt != nil:
+			n.Spoken++
+			if e.Author == chief.CaptureAuthorUser {
+				n.SpokenFromYou++
+			}
+		case e.Kind == chief.CaptureEntryScreenshot:
+			n.Screenshots++
+		case e.Kind == chief.CaptureEntryThought && e.Author == chief.CaptureAuthorUser:
+			n.Typed++
+		default:
+			n.Other++
+		}
+	}
+	return n
+}
+
+// String lists the counts that aren't zero, as in "3 new spoken lines (2 from
+// you) and 1 new screenshot".
+func (n newEntries) String() string {
+	var parts []string
+	if n.Spoken > 0 {
+		spoken := counted(n.Spoken, "new spoken line", "new spoken lines")
+		if n.SpokenFromYou > 0 && n.SpokenFromYou < n.Spoken {
+			spoken += fmt.Sprintf(" (%d from you)", n.SpokenFromYou)
+		}
+		parts = append(parts, spoken)
+	}
+	for _, c := range []struct {
+		n         int
+		one, many string
+	}{
+		{n.Typed, "new typed note from you", "new typed notes from you"},
+		{n.Screenshots, "new screenshot", "new screenshots"},
+		{n.Other, "new entry", "new entries"},
+	} {
+		if c.n > 0 {
+			parts = append(parts, counted(c.n, c.one, c.many))
+		}
+	}
+	if len(parts) < 2 {
+		return strings.Join(parts, "")
+	}
+	return strings.Join(parts[:len(parts)-1], ", ") + " and " + parts[len(parts)-1]
+}
+
+func counted(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return fmt.Sprintf("%d %s", n, many)
 }
 
 func pause(ctx context.Context, d time.Duration) {

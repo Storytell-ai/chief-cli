@@ -297,7 +297,8 @@ chief open https://chief.bot/shared/capture/4b1f...
 | ---------------- | ---------------------------------------------------------------------------------- |
 | `--live`         | Print what came after a pause of five seconds, instead of when recording stops     |
 | `--follow`       | Keep printing what comes, one JSON object per line when piped (implies `--live`)   |
-| `--notify`       | Print where to read each capture whenever recording stops, until interrupted       |
+| `--notify`       | Print what came into each capture whenever recording stops, until interrupted      |
+| `--key`          | With `--notify`, print only while this session was the one active last             |
 | `--capture`      | Wait for this capture alone, in any project                                        |
 | `--cursor`       | Wait for what changes after this cursor (default from now)                         |
 | `--timeout`      | Stop after this long, with an empty result if nothing came (default `0`, no limit) |
@@ -306,11 +307,13 @@ chief open https://chief.bot/shared/capture/4b1f...
 
 `wait` returns at once when nothing is being recorded. Each result has the command that goes on from it, whose cursor skips nothing: `read` prints it as `wait`, and `wait` as `next`. An entry whose id was seen before replaces the earlier one. `--follow` outlives a failing connection; if its cursor is too old it says so and follows from then on. Ctrl-C ends it without an error.
 
-`--notify` is for a monitor that wakes an agent once per finished recording. It prints plain text even when piped, one line per capture with entries it hasn't printed that capture for, so a rename or a change to who said something prints nothing. A line holds no words of the capture: only its id, its title, and how to read it. With `--json` each line is an object with `capture_id`, `title` and `read`. It can't be combined with `--live`, `--follow`, `--timeout` or `--screenshots`, keeps going through a failing connection, and exits only when the API key is rejected or lacks the scope (401 or 403).
+`--notify` is for a monitor that wakes an agent once per finished recording. Each time recording stops it prints, for each capture, the entries it hasn't printed that capture for, so a rename or a change to who said something prints nothing. On a terminal that is the capture's title and id followed by those entries. Piped, where an agent reads it, it is one plain line per capture that holds no words of the capture: only its id, its title, how many entries of each sort came, and how to read it. With `--json` each line is an object with `capture_id`, `title`, `read` and `new` (counts of `spoken`, `spoken_from_you`, `typed`, `screenshots` and `other`). It can't be combined with `--live`, `--follow`, `--timeout` or `--screenshots`, keeps going through a failing connection, and exits only when the API key is rejected or lacks the scope (401 or 403).
 
 ```text
-Chief capture capture-abc stopped recording: "Weekly sync". Read it with the chief MCP read_capture tool (capture_id capture-abc), or run: chief captures read capture-abc
+Chief capture capture-abc ("Weekly sync"): 3 new spoken lines (2 from you) and 1 new screenshot. Read it with the chief MCP read_capture tool (capture_id capture-abc), or run: chief captures read capture-abc
 ```
+
+When several agent sessions each run `--notify`, `--key` makes only the one the user is working in print. The key is the process id of the session's Claude Code. Each session's hooks run `chief captures listening --key <pid>` whenever the user acts in it, which records the time in `listening.json` next to the credentials and forgets sessions whose process has ended. `wait --notify --key <pid>` counts its own start as activity, and prints a capture's entries only while no live session was active later. What it skips stays skipped, so switching sessions doesn't replay it. `listening` prints nothing, needs no API key or network access, and succeeds even when it can't write the file. Without `--key`, `--notify` always prints.
 
 A spoken entry labeled You is a best guess at who spoke. It can change for as long as the capture is being recorded, and is never proof.
 

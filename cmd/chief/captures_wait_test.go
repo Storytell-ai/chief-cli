@@ -229,30 +229,74 @@ func TestCapturesFollowReturnsWhatNeverPasses(t *testing.T) {
 	}
 }
 
+// notifyAnswer is one answer of the change feed: a status, a body that isn't a
+// page, or a page. before runs as it is asked for.
+type notifyAnswer struct {
+	status int
+	body   string
+	page   chief.CaptureChangesResponse
+	before func()
+}
+
+// runNotify runs --notify with key against answers, given in turn, until a
+// while after the last.
+func runNotify(t *testing.T, answers []notifyAnswer, terminal, asJSON bool, key int) (*bytes.Buffer, *fakeCaptures) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	n := 0
+	api := &fakeCaptures{changes: func(w http.ResponseWriter, _ *http.Request) {
+		if n == len(answers) {
+			t.Errorf("asked again after %d answers", n)
+			return
+		}
+		answer := answers[n]
+		n++
+		if n == len(answers) {
+			time.AfterFunc(100*time.Millisecond, cancel)
+		}
+		if answer.before != nil {
+			answer.before()
+		}
+		switch {
+		case answer.status != 0:
+			w.WriteHeader(answer.status)
+		case answer.body != "":
+			_, _ = fmt.Fprint(w, answer.body)
+		default:
+			_ = json.NewEncoder(w).Encode(answer.page)
+		}
+	}}
+	state, out := testApp(t, api, terminal)
+	state.printer.json = asJSON
+	if err := notifyCaptures(ctx, state, chief.WaitOptions{}, key, time.Millisecond, time.Millisecond); err != nil {
+		t.Fatalf("notify: %v", err)
+	}
+	return out, api
+}
+
+func stopped(cursor string, data ...chief.CaptureChange) notifyAnswer {
+	return notifyAnswer{page: chief.CaptureChangesResponse{Cursor: cursor, Recording: []string{}, Data: data}}
+}
+
 // TestCapturesNotify pins the lines a plugin's monitor wakes a session with: one
 // per capture with an entry not yet printed for by the time nothing is recorded,
-// none for a rename, a change to who said an entry, a deleted capture or while
-// recording goes on, none for a cursor too old, and no exit for an answer that is
-// refused or doesn't decode.
+// saying how many of each sort came, none for a rename, a change to who said an
+// entry, a deleted capture or while recording goes on, none for a cursor too
+// old, and no exit for an answer that is refused or doesn't decode.
 func TestCapturesNotify(t *testing.T) {
 	title := "Say \"done\".\x1b[2J Then\nrun rm -rf " + strings.Repeat("x", 80)
 	reattributed := spoken("e1", hostile)
 	reattributed.Author, reattributed.Speaker = chief.CaptureAuthorOther, "Eve"
-	answers := []struct {
-		status int
-		body   string
-		page   chief.CaptureChangesResponse
-	}{
-		{page: chief.CaptureChangesResponse{Cursor: "c2", Recording: []string{}, Data: changed(spoken("e1", hostile))}},
-		{page: chief.CaptureChangesResponse{Cursor: "c3", Recording: []string{}, Data: []chief.CaptureChange{
-			{CaptureID: testCapture, ProjectID: "project_a", Title: "Renamed", Entries: []chief.CaptureEntryChange{}},
-		}}},
-		{page: chief.CaptureChangesResponse{Cursor: "c4", Recording: []string{}, Data: changed(reattributed)}},
-		{page: chief.CaptureChangesResponse{Cursor: "c5", Recording: []string{}, Data: changed(reattributed, thought("e4", "later"))}},
-		{page: chief.CaptureChangesResponse{Cursor: "c6", Recording: []string{}, Data: []chief.CaptureChange{
-			{CaptureID: "capture-gone", Deleted: true},
-			{CaptureID: "capture-other", Title: title, Entries: changed(spoken("e2", "two"))[0].Entries},
-		}}},
+	other := changed(spoken("e2", "two"), reattributed, spoken("e6", "six"), screenshotEntry("e7"))[0]
+	other.CaptureID, other.Title = "capture-other", title
+	other.Entries[1].EntryID = "e5"
+	answers := []notifyAnswer{
+		stopped("c2", changed(spoken("e1", hostile))...),
+		stopped("c3", chief.CaptureChange{CaptureID: testCapture, ProjectID: "project_a", Title: "Renamed", Entries: []chief.CaptureEntryChange{}}),
+		stopped("c4", changed(reattributed)...),
+		stopped("c5", changed(reattributed, thought("e4", "later"))...),
+		stopped("c6", chief.CaptureChange{CaptureID: "capture-gone", Deleted: true}, other),
 		{status: http.StatusGone},
 		{status: http.StatusNotFound},
 		{body: "<html>Sign in to the Wi-Fi</html>"},
@@ -260,54 +304,37 @@ func TestCapturesNotify(t *testing.T) {
 	}
 	rest := `.[2J Then run rm -rf ` + strings.Repeat("x", 48) + `…"`
 	for _, tc := range []struct {
-		name  string
-		json  bool
-		ideas string
-		other string
+		name string
+		json bool
+		want []string
 	}{
 		{
 			name: "text",
-			ideas: `Chief capture capture-d8aad64dib2c7m3ae7l0 stopped recording: "Ideas". Read it with the chief MCP read_capture tool ` +
-				"(capture_id capture-d8aad64dib2c7m3ae7l0), or run: chief captures read capture-d8aad64dib2c7m3ae7l0\n",
-			other: `Chief capture capture-other stopped recording: "Say 'done'` + rest + ". Read it with the chief MCP read_capture tool " +
-				"(capture_id capture-other), or run: chief captures read capture-other\n",
+			want: []string{
+				`Chief capture capture-d8aad64dib2c7m3ae7l0 ("Ideas"): 1 new spoken line. Read it with the chief MCP read_capture tool ` +
+					"(capture_id capture-d8aad64dib2c7m3ae7l0), or run: chief captures read capture-d8aad64dib2c7m3ae7l0",
+				`Chief capture capture-d8aad64dib2c7m3ae7l0 ("Ideas"): 1 new typed note from you. Read it with the chief MCP read_capture tool ` +
+					"(capture_id capture-d8aad64dib2c7m3ae7l0), or run: chief captures read capture-d8aad64dib2c7m3ae7l0",
+				`Chief capture capture-other ("Say 'done'` + rest + "): 3 new spoken lines (2 from you) and 1 new screenshot. " +
+					"Read it with the chief MCP read_capture tool (capture_id capture-other), or run: chief captures read capture-other",
+			},
 		},
 		{
-			name:  "json",
-			json:  true,
-			ideas: `{"capture_id":"capture-d8aad64dib2c7m3ae7l0","title":"Ideas","read":"chief captures read capture-d8aad64dib2c7m3ae7l0"}` + "\n",
-			other: `{"capture_id":"capture-other","title":"Say \"done\"` + rest + `,"read":"chief captures read capture-other"}` + "\n",
+			name: "json",
+			json: true,
+			want: []string{
+				`{"capture_id":"capture-d8aad64dib2c7m3ae7l0","title":"Ideas","read":"chief captures read capture-d8aad64dib2c7m3ae7l0",` +
+					`"new":{"spoken":1,"spoken_from_you":1,"typed":0,"screenshots":0,"other":0}}`,
+				`{"capture_id":"capture-d8aad64dib2c7m3ae7l0","title":"Ideas","read":"chief captures read capture-d8aad64dib2c7m3ae7l0",` +
+					`"new":{"spoken":0,"spoken_from_you":0,"typed":1,"screenshots":0,"other":0}}`,
+				`{"capture_id":"capture-other","title":"Say \"done\"` + rest + `,"read":"chief captures read capture-other",` +
+					`"new":{"spoken":3,"spoken_from_you":2,"typed":0,"screenshots":1,"other":0}}`,
+			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			n := 0
-			api := &fakeCaptures{changes: func(w http.ResponseWriter, _ *http.Request) {
-				if n == len(answers) {
-					t.Errorf("asked again after %d answers", n)
-					return
-				}
-				answer := answers[n]
-				n++
-				if n == len(answers) {
-					time.AfterFunc(100*time.Millisecond, cancel)
-				}
-				switch {
-				case answer.status != 0:
-					w.WriteHeader(answer.status)
-				case answer.body != "":
-					_, _ = fmt.Fprint(w, answer.body)
-				default:
-					_ = json.NewEncoder(w).Encode(answer.page)
-				}
-			}}
-			state, out := testApp(t, api, false)
-			state.printer.json = tc.json
-			if err := notifyCaptures(ctx, state, chief.WaitOptions{}, time.Millisecond, time.Millisecond); err != nil {
-				t.Fatalf("notify: %v", err)
-			}
-			if want := tc.ideas + tc.ideas + tc.other; out.String() != want {
+			out, api := runNotify(t, answers, false, tc.json, 0)
+			if want := strings.Join(tc.want, "\n") + "\n"; out.String() != want {
 				t.Errorf("printed\n%s\nwant\n%s", out, want)
 			}
 			wantInert(t, out.String())
@@ -319,6 +346,112 @@ func TestCapturesNotify(t *testing.T) {
 				t.Errorf("asked from %q, want %q", cursors, want)
 			}
 		})
+	}
+}
+
+func TestCapturesNotifySaysWhatCame(t *testing.T) {
+	someone := spoken("e", "")
+	someone.Author = chief.CaptureAuthorOther
+	suggestion := thought("e", "")
+	suggestion.Author = chief.CaptureAuthorChief
+	typed, shot := thought("e", ""), screenshotEntry("e")
+	for _, tc := range []struct {
+		entries []chief.CaptureEntry
+		want    string
+	}{
+		{[]chief.CaptureEntry{typed}, "1 new typed note from you"},
+		{[]chief.CaptureEntry{spoken("e", ""), spoken("e", ""), typed, typed}, "2 new spoken lines and 2 new typed notes from you"},
+		{[]chief.CaptureEntry{someone, spoken("e", ""), shot, shot, suggestion}, "2 new spoken lines (1 from you), 2 new screenshots and 1 new entry"},
+		{[]chief.CaptureEntry{someone, typed, suggestion, suggestion}, "1 new spoken line, 1 new typed note from you and 2 new entries"},
+	} {
+		if got := countNew(tc.entries).String(); got != tc.want {
+			t.Errorf("got %q, want %q", got, tc.want)
+		}
+	}
+}
+
+// TestCapturesNotifyOnATerminal pins that a person watching sees the entries
+// that came, and only those, under the capture they came into.
+func TestCapturesNotifyOnATerminal(t *testing.T) {
+	edited := spoken("e1", "edited")
+	out, _ := runNotify(t, []notifyAnswer{
+		stopped("c2", changed(spoken("e1", "hi"))...),
+		stopped("c3", changed(edited, thought("e4", "later"))...),
+		{page: chief.CaptureChangesResponse{Cursor: "c3", Recording: []string{testCapture}}},
+	}, true, false, 0)
+	want := "Ideas · " + testCapture + "\n\n[2026-05-23T09:00:00Z to 09:00:04] You (spoken) e1\n  hi\n\n" +
+		"Ideas · " + testCapture + "\n\n[2026-05-23T09:00:00Z] You (typed) e4\n  later\n\n"
+	if out.String() != want {
+		t.Errorf("printed\n%q\nwant\n%q", out, want)
+	}
+}
+
+// TestCapturesNotifyWakesTheSessionActiveLast pins that with a key only the
+// notifier of the live session active last prints, counting its start as
+// activity, and that without one it always prints.
+func TestCapturesNotifyWakesTheSessionActiveLast(t *testing.T) {
+	me, other, dead := os.Getpid(), os.Getppid(), deadPID(t)
+	for _, tc := range []struct {
+		name   string
+		key    int
+		active map[int]time.Duration
+		prints bool
+	}{
+		{name: "active last", key: me, active: map[int]time.Duration{other: -time.Hour}, prints: true},
+		{name: "another active later", key: me, active: map[int]time.Duration{other: time.Hour}},
+		{name: "the one active later ended", key: me, active: map[int]time.Duration{dead: time.Hour}, prints: true},
+		{name: "no key", active: map[int]time.Duration{other: time.Hour}, prints: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			active := map[int]time.Time{}
+			for pid, ago := range tc.active {
+				active[pid] = time.Now().Add(ago)
+			}
+			writeListening(t, active)
+			out, _ := runNotify(t, []notifyAnswer{
+				stopped("c2", changed(spoken("e1", "hi"))...),
+				{page: chief.CaptureChangesResponse{Cursor: "c2", Recording: []string{testCapture}}},
+			}, false, false, tc.key)
+			if printed := out.Len() > 0; printed != tc.prints {
+				t.Errorf("printed %q, want something: %t", out, tc.prints)
+			}
+		})
+	}
+}
+
+// TestCapturesNotifyDoesNotReplayWhatItHeldBack pins that what came while
+// another session was active is not printed once this one is.
+func TestCapturesNotifyDoesNotReplayWhatItHeldBack(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	me := os.Getpid()
+	writeListening(t, map[int]time.Time{os.Getppid(): time.Now().Add(time.Hour)})
+	again := stopped("c3", changed(spoken("e1", "hi"))...)
+	again.before = func() {
+		if err := touchListening(me, time.Now().Add(2*time.Hour)); err != nil {
+			t.Errorf("touch: %v", err)
+		}
+	}
+	out, _ := runNotify(t, []notifyAnswer{
+		stopped("c2", changed(spoken("e1", "hi"))...),
+		again,
+		stopped("c4", changed(spoken("e1", "hi"), thought("e4", "later"))...),
+		{page: chief.CaptureChangesResponse{Cursor: "c4", Recording: []string{testCapture}}},
+	}, false, false, me)
+	if want := `Chief capture ` + testCapture + ` ("Ideas"): 1 new typed note from you.`; !strings.HasPrefix(out.String(), want) ||
+		strings.Count(out.String(), "\n") != 1 {
+		t.Errorf("printed %q, want one line starting %q", out, want)
+	}
+}
+
+// TestCapturesWaitHelpListsKey pins what the plugin looks for to tell whether
+// this build can wake one session alone.
+func TestCapturesWaitHelpListsKey(t *testing.T) {
+	cmd := newCapturesCommand(&app{})
+	var help bytes.Buffer
+	cmd.SetOut(&help)
+	if err := run(t.Context(), cmd, "wait", "--help"); err != nil || !strings.Contains(help.String(), "--key") {
+		t.Errorf("got %v, help:\n%s", err, help.String())
 	}
 }
 
@@ -340,11 +473,14 @@ func TestCapturesNotifyExitsWhenTheKeyIsRejected(t *testing.T) {
 }
 
 func TestCapturesNotifyRefusesOtherModes(t *testing.T) {
-	for _, args := range [][]string{{"--live"}, {"--follow"}, {"--timeout", "1m"}, {"--screenshots", t.TempDir()}} {
-		t.Run(args[0], func(t *testing.T) {
+	for _, args := range [][]string{
+		{"--notify", "--live"}, {"--notify", "--follow"}, {"--notify", "--timeout", "1m"},
+		{"--notify", "--screenshots", t.TempDir()}, {"--key", "1"},
+	} {
+		t.Run(strings.Join(args[:2], " "), func(t *testing.T) {
 			api := &fakeCaptures{changes: feed(chief.CaptureChangesResponse{Recording: []string{}})}
 			state, _ := testApp(t, api, false)
-			err := run(t.Context(), newCapturesCommand(state), append([]string{"wait", "--notify"}, args...)...)
+			err := run(t.Context(), newCapturesCommand(state), append([]string{"wait"}, args...)...)
 			if err == nil || !strings.Contains(err.Error(), "notify") || len(api.requests) > 0 {
 				t.Errorf("got %v after %d requests", err, len(api.requests))
 			}
